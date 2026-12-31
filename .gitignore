@@ -2,3 +2,5 @@
 *.pdb
 *.log
 .DS_Store
+*.bin
+*.exe
