@@ -76,7 +76,25 @@ impl Gpu {
     }
 }
 
-pub fn probe() -> Result<Gpu> {
+pub enum Probe<T = Gpu> {
+    Found(T),
+    Absent(String),
+}
+
+// Before PCI identification NVAPI is optional. Once a card matches, any
+// ambiguity or communication failure must abort the lighting command.
+fn probe_matches<T>(
+    handles: &[Handle],
+    handshake: impl FnOnce(Handle) -> Result<T>,
+) -> Result<Probe<T>> {
+    match handles {
+        [] => Ok(Probe::Absent("no matching Colorful 4070".into())),
+        [gpu] => handshake(*gpu).map(Probe::Found),
+        _ => anyhow::bail!("multiple matching GPUs"),
+    }
+}
+
+fn candidates() -> Result<(Gpu, Transfer, Vec<Handle>)> {
     // SAFETY: x64 NVAPI dispatch IDs use the associated C ABI function types.
     // No symbol or physical GPU handle escapes the library lifetime.
     unsafe {
@@ -94,7 +112,7 @@ pub fn probe() -> Result<Gpu> {
         let read = mem::transmute::<*const c_void, Transfer>(get(0x4d7b0709)?);
         let write = mem::transmute::<*const c_void, Transfer>(get(0x283ac65a)?);
         ensure!(init() == 0, "NVAPI initialization failed");
-        let mut device = Gpu {
+        let device = Gpu {
             handle: ptr::null_mut(),
             write,
             unload,
@@ -106,6 +124,7 @@ pub fn probe() -> Result<Gpu> {
             enumerate(handles.as_mut_ptr(), &mut count) == 0,
             "GPU enumeration failed"
         );
+        let mut matches = Vec::new();
         for gpu in handles.into_iter().take(count as usize) {
             let (mut pci, mut sub, mut rev, mut ext) = (0, 0, 0, 0);
             if identify(gpu, &mut pci, &mut sub, &mut rev, &mut ext) != 0 {
@@ -114,20 +133,46 @@ pub fn probe() -> Result<Gpu> {
             if pci != 0x278610de || sub != 0x15617377 {
                 continue;
             }
-            ensure!(device.handle.is_null(), "multiple matching GPUs");
-            transfer(write, gpu, &mut [0xaa, 0xef, 0x81, 0x02, 0x1c, 0x02])
-                .context("Colorful identity request")?;
-            let mut reply = [0; 64];
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            transfer(read, gpu, &mut reply)?;
-            ensure!(
-                reply[..8] == [0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02],
-                "unknown Colorful firmware response {:02x?}",
-                &reply[..8]
-            );
-            device.handle = gpu;
+            matches.push(gpu);
         }
-        ensure!(!device.handle.is_null(), "no matching Colorful 4070");
-        Ok(device)
+        Ok((device, read, matches))
     }
+}
+
+pub fn probe() -> Result<Probe> {
+    let (mut device, read, matches) = match candidates() {
+        Ok(found) => found,
+        Err(error) => return Ok(Probe::Absent(format!("{error:#}"))),
+    };
+    probe_matches(&matches, |gpu| {
+        transfer(device.write, gpu, &mut [0xaa, 0xef, 0x81, 0x02, 0x1c, 0x02])
+            .context("Colorful identity request")?;
+        let mut reply = [0; 64];
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        transfer(read, gpu, &mut reply)?;
+        ensure!(
+            reply[..8] == [0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02],
+            "unknown Colorful firmware response {:02x?}",
+            &reply[..8]
+        );
+        device.handle = gpu;
+        Ok(device)
+    })
+}
+
+#[test]
+fn only_absent_cards_can_be_skipped() {
+    let handle = ptr::null_mut();
+    let unexpected = |_| -> Result<()> { panic!("unexpected handshake") };
+    assert!(matches!(
+        probe_matches(&[], unexpected),
+        Ok(Probe::Absent(_))
+    ));
+    assert!(probe_matches(&[handle, handle], unexpected).is_err());
+    assert!(matches!(
+        probe_matches(&[handle], |_| Ok(42)),
+        Ok(Probe::Found(42))
+    ));
+    let failed = probe_matches::<()>(&[handle], |_| anyhow::bail!("identity request failed"));
+    assert_eq!(failed.err().unwrap().to_string(), "identity request failed");
 }

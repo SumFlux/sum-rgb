@@ -43,6 +43,26 @@ impl Command {
 }
 
 impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim_start_matches('\u{feff}');
+        ensure!(!text.trim().is_empty(), "config file is empty");
+        let config: Self = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn is_enabled_target(&self, id: &str) -> bool {
+        match id {
+            "gpu" => self.gpu,
+            id if id.starts_with("mb.") => self.aura && id.len() > 3,
+            id if id.starts_with("ram.") => self
+                .ram_addresses
+                .iter()
+                .any(|a| id == format!("ram.{a:#04x}")),
+            _ => false,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (index, address) in self.ram_addresses.iter().enumerate() {
             ensure!(
@@ -95,6 +115,47 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_config_requires_content() {
+        for text in ["", " \r\n\t", "\u{feff}", "\u{feff} \r\n"] {
+            assert_eq!(
+                Config::parse(text).unwrap_err().to_string(),
+                "config file is empty"
+            );
+        }
+        for text in ["on = false", "\u{feff}on = false"] {
+            assert_eq!(
+                Config::parse(text).unwrap(),
+                Config {
+                    on: false,
+                    ..Config::default()
+                }
+            );
+        }
+        assert!(Config::parse("ram_addresses = [0x50]").is_err());
+    }
+
+    #[test]
+    fn menu_only_lists_enabled_devices() {
+        let mut cfg = Config::default();
+        let ids = ["gpu", "mb.argb1", "mb.fixed1", "ram.0x71", "ram.0x73"];
+        assert!(ids.iter().all(|id| cfg.is_enabled_target(id)));
+        for id in [
+            "all", "mb", "mb.", "argb", "ram", "ram.0x72", "ram.113", "gup",
+        ] {
+            assert!(!cfg.is_enabled_target(id));
+        }
+        cfg.gpu = false;
+        cfg.aura = false;
+        cfg.ram_addresses = vec![0x73];
+        let visible: Vec<_> = ids
+            .into_iter()
+            .filter(|id| cfg.is_enabled_target(id))
+            .collect();
+        assert_eq!(visible, ["ram.0x73"]);
+    }
+
     #[test]
     fn power_and_groups() {
         let mut cfg = Config::default();

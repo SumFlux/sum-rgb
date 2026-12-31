@@ -15,9 +15,7 @@ pub fn read() -> Result<Config> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Config::default()),
         Err(e) => return Err(e.into()),
     };
-    let config: Config = toml::from_str(text.trim_start_matches('\u{feff}'))?;
-    config.validate()?;
-    Ok(config)
+    Config::parse(&text)
 }
 
 fn memory(addresses: &[u8], config: &Config, probe: bool) -> Result<()> {
@@ -48,17 +46,17 @@ fn memory(addresses: &[u8], config: &Config, probe: bool) -> Result<()> {
     Ok(())
 }
 
-fn optional_gpu(probe: bool) -> Option<gpu::Gpu> {
-    match gpu::probe() {
-        Ok(card) => {
+fn optional_gpu(probe: bool) -> Result<Option<gpu::Gpu>> {
+    match gpu::probe().context("gpu")? {
+        gpu::Probe::Found(card) => {
             if probe {
                 println!("gpu Colorful RTX 4070 NVAPI 0x61 B00A");
             }
-            Some(card)
+            Ok(Some(card))
         }
-        Err(error) => {
-            eprintln!("GPU skipped: {error:#}");
-            None
+        gpu::Probe::Absent(reason) => {
+            eprintln!("GPU skipped: {reason}");
+            Ok(None)
         }
     }
 }
@@ -93,7 +91,7 @@ pub fn run(command: &Command) -> Result<Config> {
         None
     };
     let card = if config.gpu && command.selects("gpu") {
-        optional_gpu(probe)
+        optional_gpu(probe)?
     } else {
         None
     };
@@ -129,12 +127,7 @@ pub fn run(command: &Command) -> Result<Config> {
                 board.apply(&config, command)?;
             }
             if let Some(gpu) = card {
-                if let Err(error) = gpu.apply(config.effective("gpu")) {
-                    if matches!(command, Command::Set(id, _) if id == "gpu") {
-                        return Err(error);
-                    }
-                    eprintln!("GPU skipped: {error:#}");
-                }
+                gpu.apply(config.effective("gpu")).context("gpu")?;
             }
         }
         fs::rename(&tmp, &path)?;

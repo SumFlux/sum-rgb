@@ -25,6 +25,7 @@ const ON: usize = 3;
 const OFF: usize = 4;
 const STARTUP: usize = 5;
 const EXIT: usize = 6;
+const CONFIG_ERROR: usize = 7;
 const PICK: usize = 10;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -135,6 +136,24 @@ impl Popup {
         );
         Ok(())
     }
+    fn show(&self, window: HWND) -> usize {
+        unsafe {
+            let mut pos = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pos);
+            SetForegroundWindow(window);
+            let result = TrackPopupMenu(
+                self.0,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pos.x,
+                pos.y,
+                0,
+                window,
+                null(),
+            );
+            PostMessageW(window, WM_NULL, 0, 0);
+            result as usize
+        }
+    }
 }
 impl Drop for Popup {
     fn drop(&mut self) {
@@ -145,13 +164,32 @@ impl Drop for Popup {
 }
 
 fn menu(window: HWND) -> Result<()> {
-    let config = app::read().unwrap_or_default();
     let menu = Popup::new()?;
+    let config = match app::read() {
+        Ok(config) => config,
+        Err(error) => {
+            menu.add(CONFIG_ERROR, "配置读取失败，查看详情…", 0)?;
+            menu.add(0, "", MF_SEPARATOR)?;
+            menu.add(EXIT, "退出", 0)?;
+            match menu.show(window) {
+                CONFIG_ERROR => message(window, &format!("{error:#}"), MB_ICONERROR),
+                EXIT => unsafe { PostQuitMessage(0) },
+                _ => {}
+            }
+            return Ok(());
+        }
+    };
     menu.add(ON, "开灯", if config.on { MF_CHECKED } else { 0 })?;
     menu.add(OFF, "关灯", if config.on { 0 } else { MF_CHECKED })?;
     menu.add(0, "", MF_SEPARATOR)?;
     let mut targets = vec![("all", RgbColor::WARM_WHITE)];
-    targets.extend(config.colors.iter().map(|(id, c)| (id.as_str(), *c)));
+    targets.extend(
+        config
+            .colors
+            .iter()
+            .filter(|(id, _)| config.is_enabled_target(id))
+            .map(|(id, c)| (id.as_str(), *c)),
+    );
     for (index, (id, color)) in targets.iter().enumerate() {
         let label = if *id == "all" {
             "统一颜色".to_string()
@@ -168,23 +206,7 @@ fn menu(window: HWND) -> Result<()> {
     menu.add(0, "", MF_SEPARATOR)?;
     menu.add(STARTUP, "如何开机自启…", 0)?;
     menu.add(EXIT, "退出", 0)?;
-    let action = unsafe {
-        let mut pos = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pos);
-        SetForegroundWindow(window);
-        let result = TrackPopupMenu(
-            menu.0,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pos.x,
-            pos.y,
-            0,
-            window,
-            null(),
-        );
-        PostMessageW(window, WM_NULL, 0, 0);
-        result as usize
-    };
-    match action {
+    match menu.show(window) {
         ON => execute(&["on"]),
         OFF => execute(&["off"]),
         STARTUP => {
@@ -212,7 +234,20 @@ fn menu(window: HWND) -> Result<()> {
     }
 }
 
+struct TrayState {
+    restart: u32,
+    icon: NOTIFYICONDATAW,
+}
+
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // run_loop keeps the state alive until it clears GWLP_USERDATA.
+    let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const TrayState;
+    if let Some(state) = state.as_ref() {
+        if state.restart != 0 && msg == state.restart {
+            Shell_NotifyIconW(NIM_ADD, &state.icon);
+            return 0;
+        }
+    }
     let action = match msg {
         CALLBACK if l as u32 == WM_LBUTTONUP => TOGGLE,
         CALLBACK if l as u32 == WM_RBUTTONUP => MENU,
@@ -297,6 +332,9 @@ fn run_loop() -> Result<()> {
         );
         ensure!(!window.is_null(), "cannot create tray window");
         let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if restart != 0 {
+            ChangeWindowMessageFilterEx(window, restart, MSGFLT_ALLOW, null_mut());
+        }
         let mut icon = NOTIFYICONDATAW {
             cbSize: mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: window,
@@ -308,10 +346,12 @@ fn run_loop() -> Result<()> {
         };
         let tip = wide("sum-rgb · 左键开关，右键设置");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
+        let state = TrayState { restart, icon };
         ensure!(
-            Shell_NotifyIconW(NIM_ADD, &icon) != 0,
+            Shell_NotifyIconW(NIM_ADD, &state.icon) != 0,
             "cannot add tray icon"
         );
+        SetWindowLongPtrW(window, GWLP_USERDATA, (&state as *const TrayState) as isize);
         if let Err(error) = register_key(window, &config.hotkey) {
             message(window, &format!("{error:#}"), MB_ICONWARNING);
         }
@@ -334,16 +374,14 @@ fn run_loop() -> Result<()> {
                     message(window, &format!("{error:#}"), MB_ICONERROR);
                 }
             } else {
-                if msg.message == restart && restart != 0 {
-                    Shell_NotifyIconW(NIM_ADD, &icon);
-                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
         UnregisterHotKey(window, 1);
-        Shell_NotifyIconW(NIM_DELETE, &icon);
-        DestroyIcon(icon.hIcon);
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        Shell_NotifyIconW(NIM_DELETE, &state.icon);
+        DestroyIcon(state.icon.hIcon);
         DestroyWindow(window);
     }
     Ok(())

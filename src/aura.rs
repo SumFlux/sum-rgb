@@ -1,5 +1,6 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use hidapi::{HidApi, HidDevice};
+use std::time::{Duration, Instant};
 
 pub struct Board {
     device: HidDevice,
@@ -17,16 +18,54 @@ fn send(device: &HidDevice, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn query(device: &HidDevice, command: u8) -> Result<[u8; 65]> {
+fn matches_reply(reply: &[u8], command: u8, channel: Option<u8>) -> bool {
+    reply.len() >= 64
+        && reply[0] == 0xec
+        && reply[1] == (command & 0x7f)
+        && channel.is_none_or(|index| reply[2] == index)
+}
+
+fn query(device: &HidDevice, command: u8, channel: Option<u8>) -> Result<[u8; 65]> {
     send(device, &[0xec, command])?;
-    let mut reply = [0; 65];
-    let size = device.read_timeout(&mut reply, 500)?;
-    ensure!(
-        size >= 64 && reply[0] == 0xec && reply[1] == command & 0x7f,
-        "invalid Aura reply for {command:#x}: {size} bytes {:02x?}",
-        &reply[..6]
-    );
-    Ok(reply)
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut last = [0; 6];
+    let mut last_size = 0;
+    loop {
+        let left_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        if left_ms == 0 {
+            break;
+        }
+        let mut reply = [0; 65];
+        let size = device.read_timeout(&mut reply, left_ms)?;
+        if size == 0 {
+            break;
+        }
+        if matches_reply(&reply[..size], command, channel) {
+            return Ok(reply);
+        }
+        last_size = size;
+        last.copy_from_slice(&reply[..6]);
+    }
+    bail!(
+        "Aura timeout for {command:#x} channel {channel:?}, last: {last_size} bytes {:02x?}",
+        &last[..last_size.min(6)]
+    )
+}
+
+#[test]
+fn ignore_unrelated_aura_reports() {
+    let mut frame = [0; 64];
+    frame[..3].copy_from_slice(&[0xec, 0x31, 2]);
+    assert!(matches_reply(&frame, 0xb1, Some(2)));
+    assert!(!matches_reply(&frame, 0xb1, Some(1)));
+    assert!(!matches_reply(&frame[..63], 0xb1, Some(2)));
+    assert!(!matches_reply(&frame, 0x82, None));
+    frame[1] = 0x02;
+    assert!(matches_reply(&frame, 0x82, None));
+    frame[0] = 0;
+    assert!(!matches_reply(&frame, 0x82, None));
 }
 
 impl Board {
@@ -46,27 +85,26 @@ impl Board {
             "multiple matching Aura controllers"
         );
         let device = info.open_device(&api)?;
-        let version = query(&device, 0x82)?;
+        let version = query(&device, 0x82, None)?;
         let firmware = std::str::from_utf8(&version[2..18])?
             .trim_end_matches('\0')
             .to_owned();
-        let config = query(&device, 0xb0)?;
+        ensure!(
+            firmware.starts_with("AULA3-AR32-"),
+            "unsupported Aura firmware {firmware}"
+        );
+        let config = query(&device, 0xb0, None)?;
         let fixed = config[4 + 0x1b];
         let argb = config[6];
         let mut channels = Vec::new();
         for index in 0..16 {
             send(&device, &[0xec, 0x31, index])?;
-            let reply = query(&device, 0xb1)?;
-            ensure!(reply[2] == index, "Aura channel mismatch");
+            let reply = query(&device, 0xb1, Some(index))?;
             if reply[3] == 0 {
                 break;
             }
             channels.push(reply[3]);
         }
-        ensure!(
-            firmware.starts_with("AULA3-AR32-"),
-            "unsupported Aura firmware {firmware}"
-        );
         let channels = crate::protocol::channels(fixed, argb, &channels)?;
         Ok(Self {
             device,
