@@ -151,7 +151,8 @@ pub fn probe() -> Result<Probe> {
         std::thread::sleep(std::time::Duration::from_millis(30));
         transfer(read, gpu, &mut reply)?;
         ensure!(
-            reply[..8] == [0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02],
+            reply[..8] == [0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02]
+                || reply[..8] == [0xaa, 0xef, 0x81, 0x02, 0x01, 0x55, 0x72, 0x02],
             "unknown Colorful firmware response {:02x?}",
             &reply[..8]
         );

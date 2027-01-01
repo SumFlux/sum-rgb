@@ -65,11 +65,10 @@ pub fn ene_frame(count: u8, c: RgbColor) -> Result<Vec<(u16, u8)>> {
 }
 
 pub fn gpu_frame(c: RgbColor) -> Vec<u8> {
-    let mut bytes = vec![0xaa, 0xef, 0x12, 3];
-    if c.is_black() {
-        bytes.push(0);
-    } else {
-        bytes.extend([1, 255, c.r, c.g, c.b]);
+    // The V2 controller accepts 38 consecutive RGB triplets in one frame.
+    let mut bytes = vec![0xaa, 0xef, 0x01, 0x04, 0x88, 0x26];
+    for _ in 0..38 {
+        bytes.extend([c.r, c.g, c.b]);
     }
     let sum: u16 = bytes.iter().map(|&v| u16::from(v)).sum();
     bytes.extend(sum.to_le_bytes());
@@ -102,14 +101,16 @@ mod tests {
         assert!(ene_frame(11, RgbColor::BLACK).is_err());
     }
     #[test]
-    fn gpu_checksum() {
-        assert_eq!(
-            gpu_frame(RgbColor::BLACK),
-            [0xaa, 0xef, 0x12, 3, 0, 0xae, 1]
-        );
-        assert_eq!(
-            gpu_frame(RgbColor::new(1, 2, 3)),
-            [0xaa, 0xef, 0x12, 3, 1, 255, 1, 2, 3, 0xb4, 2]
-        );
+    fn gpu_v2_frame_has_38_rgb_leds_and_checksum() {
+        let off = gpu_frame(RgbColor::BLACK);
+        assert_eq!(off.len(), 122);
+        assert_eq!(&off[..6], &[0xaa, 0xef, 0x01, 0x04, 0x88, 0x26]);
+        assert!(off[6..120].iter().all(|byte| *byte == 0));
+        assert_eq!(u16::from_le_bytes([off[120], off[121]]), 0x024c);
+
+        let color = gpu_frame(RgbColor::new(1, 2, 3));
+        assert_eq!(color.len(), 122);
+        assert_eq!(&color[6..12], &[1, 2, 3, 1, 2, 3]);
+        assert_eq!(u16::from_le_bytes([color[120], color[121]]), 0x0330);
     }
 }
