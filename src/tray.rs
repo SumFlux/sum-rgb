@@ -226,8 +226,8 @@ fn menu(window: HWND, state: &TrayState) -> Result<()> {
     menu.add(STARTUP, "如何开机自启…", 0)?;
     menu.add(EXIT, "退出", 0)?;
     match menu.show(window) {
-        ON if !config.on || state.dirty.get() => state.run_power(&["on"]),
-        OFF if config.on || state.dirty.get() => state.run_power(&["off"]),
+        ON if !config.on || state.screen.get().is_dirty() => state.run_power(&["on"]),
+        OFF if config.on || state.screen.get().is_dirty() => state.run_power(&["off"]),
         FOLLOW => {
             state.follow.set(app::toggle_follow()?);
             let mut screen = state.screen.get();
@@ -271,21 +271,22 @@ struct TrayState {
     timer: Cell<usize>,
     retries: Cell<u8>,
     initial: Cell<bool>,
-    dirty: Cell<bool>,
 }
 
 impl TrayState {
     fn run_power(&self, args: &[&str]) -> Result<()> {
         let result = execute(args);
-        self.dirty.set(result.is_err());
+        let mut screen = self.screen.get();
+        screen.finish_power(result.is_ok());
+        self.screen.set(screen);
         result
     }
 
     fn run_partial(&self, args: &[&str]) -> Result<()> {
         let result = execute(args);
-        if result.is_err() {
-            self.dirty.set(true);
-        }
+        let mut screen = self.screen.get();
+        screen.finish_partial(result.is_ok());
+        self.screen.set(screen);
         result
     }
 
@@ -340,24 +341,17 @@ impl TrayState {
             }
         };
         self.retries.set(0);
-        let dirty = self.dirty.get();
-        if !initial && !dirty && screen.stable == Some(on) {
-            return Ok(());
-        }
-        // A failed write can leave only some devices matching the saved flag.
-        let lights_on = if initial || dirty {
-            None
-        } else {
-            Some(app::read()?.on)
-        };
-        if screen.transition(on, lights_on, dirty) {
-            self.run_power(&[if on { "on" } else { "off" }])?;
-        }
-        self.initial.set(false);
-        screen = self.screen.get();
-        screen.stable = Some(on);
+        let synced = screen.sync(
+            on,
+            initial,
+            || app::read().map(|config| config.on),
+            |power| execute(&[if power { "on" } else { "off" }]),
+        );
         self.screen.set(screen);
-        self.refresh(on);
+        self.initial.set(false);
+        if let Some(on) = synced? {
+            self.refresh(on);
+        }
         Ok(())
     }
 }
@@ -513,7 +507,6 @@ fn run_loop() -> Result<()> {
             timer: Cell::new(0),
             retries: Cell::new(0),
             initial: Cell::new(config.follow_display),
-            dirty: Cell::new(false),
         };
         ensure!(
             Shell_NotifyIconW(NIM_ADD, &icon) != 0,
@@ -609,7 +602,6 @@ fn only_new_display_events_reset_the_retry_budget() {
         timer: Cell::new(0),
         retries: Cell::new(2),
         initial: Cell::new(false),
-        dirty: Cell::new(false),
     };
     state.arm_timer(null_mut());
     assert_eq!(state.retries.get(), 2);
