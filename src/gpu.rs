@@ -52,6 +52,7 @@ fn transfer(f: Transfer, gpu: Handle, data: &mut [u8]) -> Result<()> {
 }
 
 pub struct Gpu {
+    pub firmware: &'static str,
     handle: Handle,
     write: Transfer,
     unload: Init,
@@ -113,6 +114,7 @@ fn candidates() -> Result<(Gpu, Transfer, Vec<Handle>)> {
         let write = mem::transmute::<*const c_void, Transfer>(get(0x283ac65a)?);
         ensure!(init() == 0, "NVAPI initialization failed");
         let device = Gpu {
+            firmware: "",
             handle: ptr::null_mut(),
             write,
             unload,
@@ -150,15 +152,19 @@ pub fn probe() -> Result<Probe> {
         let mut reply = [0; 64];
         std::thread::sleep(std::time::Duration::from_millis(30));
         transfer(read, gpu, &mut reply)?;
-        ensure!(
-            reply[..8] == [0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02]
-                || reply[..8] == [0xaa, 0xef, 0x81, 0x02, 0x01, 0x55, 0x72, 0x02],
-            "unknown Colorful firmware response {:02x?}",
-            &reply[..8]
-        );
+        device.firmware = firmware_name(&reply[..8])
+            .with_context(|| format!("unknown Colorful firmware response {:02x?}", &reply[..8]))?;
         device.handle = gpu;
         Ok(device)
     })
+}
+
+fn firmware_name(reply: &[u8]) -> Option<&'static str> {
+    match reply {
+        [0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02] => Some("B00A"),
+        [0xaa, 0xef, 0x81, 0x02, 0x01, 0x55, 0x72, 0x02] => Some("5501"),
+        _ => None,
+    }
 }
 
 #[test]
@@ -176,4 +182,17 @@ fn only_absent_cards_can_be_skipped() {
     ));
     let failed = probe_matches::<()>(&[handle], |_| anyhow::bail!("identity request failed"));
     assert_eq!(failed.err().unwrap().to_string(), "identity request failed");
+}
+
+#[test]
+fn identifies_supported_firmware_responses() {
+    assert_eq!(
+        firmware_name(&[0xaa, 0xef, 0x81, 0x01, 0x0a, 0xb0, 0xd5, 0x02]),
+        Some("B00A")
+    );
+    assert_eq!(
+        firmware_name(&[0xaa, 0xef, 0x81, 0x02, 0x01, 0x55, 0x72, 0x02]),
+        Some("5501")
+    );
+    assert_eq!(firmware_name(&[0; 8]), None);
 }

@@ -50,7 +50,7 @@ fn optional_gpu(probe: bool) -> Result<Option<gpu::Gpu>> {
     match gpu::probe().context("gpu")? {
         gpu::Probe::Found(card) => {
             if probe {
-                println!("gpu Colorful RTX 4070 NVAPI 0x61 B00A");
+                println!("gpu Colorful RTX 4070 NVAPI 0x61 {}", card.firmware);
             }
             Ok(Some(card))
         }
