@@ -45,6 +45,12 @@ fn active_paths() -> io::Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
 }
 
 fn target_info(path: DISPLAYCONFIG_PATH_TARGET_INFO, verbose: bool) -> io::Result<Target> {
+    let available = path.targetAvailable != 0;
+    let forced = path.statusFlags
+        & (DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT
+            | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_PATH
+            | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM)
+        != 0;
     let header = |kind, size: usize, id| DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: kind,
         size: size as u32,
@@ -60,9 +66,22 @@ fn target_info(path: DISPLAYCONFIG_PATH_TARGET_INFO, verbose: bool) -> io::Resul
             mem::size_of_val(&adapter),
             0,
         );
-        let status = DisplayConfigGetDeviceInfo(&mut adapter.header);
+        let status = DisplayConfigGetDeviceInfo(ptr::from_mut(&mut adapter).cast());
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status));
+        }
+        let mut target = Target {
+            output: path.outputTechnology,
+            sink: DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+            base: None,
+            available,
+            forced,
+            monitor_path: false,
+            pci: pci_adapter(&String::from_utf16_lossy(&adapter.adapterDevicePath)),
+        };
+        // Only probe needs further details once a path has been ruled out.
+        if !verbose && !target.pci {
+            return Ok(target);
         }
         let mut name: DISPLAYCONFIG_TARGET_DEVICE_NAME = mem::zeroed();
         name.header = header(
@@ -70,9 +89,14 @@ fn target_info(path: DISPLAYCONFIG_PATH_TARGET_INFO, verbose: bool) -> io::Resul
             mem::size_of_val(&name),
             path.id,
         );
-        let status = DisplayConfigGetDeviceInfo(&mut name.header);
+        let status = DisplayConfigGetDeviceInfo(ptr::from_mut(&mut name).cast());
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status));
+        }
+        target.sink = name.outputTechnology;
+        target.monitor_path = name.monitorDevicePath[0] != 0;
+        if !verbose && ((forced && !target.monitor_path) || connector(target.sink).is_none()) {
+            return Ok(target);
         }
         let mut base: DISPLAYCONFIG_TARGET_BASE_TYPE = mem::zeroed();
         base.header = header(
@@ -80,28 +104,16 @@ fn target_info(path: DISPLAYCONFIG_PATH_TARGET_INFO, verbose: bool) -> io::Resul
             mem::size_of_val(&base),
             path.id,
         );
-        let base = match DisplayConfigGetDeviceInfo(&mut base.header) {
+        target.base = match DisplayConfigGetDeviceInfo(ptr::from_mut(&mut base).cast()) {
             0 => Some(base.baseOutputTechnology),
             code if code == ERROR_NOT_SUPPORTED as i32 => None,
             code => return Err(io::Error::from_raw_os_error(code)),
-        };
-        let forced = DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT
-            | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_PATH
-            | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM;
-        let target = Target {
-            output: path.outputTechnology,
-            sink: name.outputTechnology,
-            base,
-            available: path.targetAvailable != 0,
-            forced: path.statusFlags & forced != 0,
-            monitor_path: name.monitorDevicePath[0] != 0,
-            pci: pci_adapter(&String::from_utf16_lossy(&adapter.adapterDevicePath)),
         };
         if verbose {
             let flags = name.flags.Anonymous.value;
             println!("display {} {} base={} pci={} available={} forced={} monitor={} EDID={} nameFromEDID={}",
                 if target.is_physical() { "physical" } else { "virtual/ignored" },
-                technology(target.output), base.map_or("unknown", technology), target.pci,
+                technology(target.output), target.base.map_or("unknown", technology), target.pci,
                 target.available, target.forced, target.monitor_path, flags & 4 != 0, flags & 1 != 0);
         }
         Ok(target)

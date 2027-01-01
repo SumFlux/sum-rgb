@@ -226,8 +226,8 @@ fn menu(window: HWND, state: &TrayState) -> Result<()> {
     menu.add(STARTUP, "如何开机自启…", 0)?;
     menu.add(EXIT, "退出", 0)?;
     match menu.show(window) {
-        ON if !config.on => execute(&["on"]),
-        OFF if config.on => execute(&["off"]),
+        ON if !config.on || state.dirty.get() => state.run_power(&["on"]),
+        OFF if config.on || state.dirty.get() => state.run_power(&["off"]),
         FOLLOW => {
             state.follow.set(app::toggle_follow()?);
             let mut screen = state.screen.get();
@@ -255,7 +255,7 @@ fn menu(window: HWND, state: &TrayState) -> Result<()> {
             } else {
                 return Ok(());
             };
-            execute(&["set", id, &color.to_string()])
+            state.run_partial(&["set", id, &color.to_string()])
         }
         _ => Ok(()),
     }
@@ -271,9 +271,24 @@ struct TrayState {
     timer: Cell<usize>,
     retries: Cell<u8>,
     initial: Cell<bool>,
+    dirty: Cell<bool>,
 }
 
 impl TrayState {
+    fn run_power(&self, args: &[&str]) -> Result<()> {
+        let result = execute(args);
+        self.dirty.set(result.is_err());
+        result
+    }
+
+    fn run_partial(&self, args: &[&str]) -> Result<()> {
+        let result = execute(args);
+        if result.is_err() {
+            self.dirty.set(true);
+        }
+        result
+    }
+
     fn refresh(&self, on: bool) {
         let mut icon = self.icon.get();
         let handle = if on { self.lit } else { self.dark };
@@ -287,6 +302,11 @@ impl TrayState {
     }
 
     fn schedule(&self, window: HWND) {
+        self.retries.set(0);
+        self.arm_timer(window);
+    }
+
+    fn arm_timer(&self, window: HWND) {
         // KillTimer doesn't remove already queued messages. A new ID makes
         // those stale expirations harmless, including during modal menus.
         let previous = self.timer.get();
@@ -310,21 +330,28 @@ impl TrayState {
             Ok(on) => on,
             Err(_) if self.retries.get() < 2 => {
                 self.retries.set(self.retries.get() + 1);
-                self.schedule(window);
+                self.arm_timer(window);
                 return Ok(());
             }
             Err(_) if initial => false,
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                self.retries.set(0);
+                return Err(error.into());
+            }
         };
         self.retries.set(0);
-        if !initial && screen.stable == Some(on) {
+        let dirty = self.dirty.get();
+        if !initial && !dirty && screen.stable == Some(on) {
             return Ok(());
         }
-        // Hardware state is unknown at process start. Apply exactly once even
-        // when the saved flag already agrees with the screen.
-        let lights_on = if initial { None } else { Some(app::read()?.on) };
-        if screen.transition(on, lights_on) {
-            execute(&[if on { "on" } else { "off" }])?;
+        // A failed write can leave only some devices matching the saved flag.
+        let lights_on = if initial || dirty {
+            None
+        } else {
+            Some(app::read()?.on)
+        };
+        if screen.transition(on, lights_on, dirty) {
+            self.run_power(&[if on { "on" } else { "off" }])?;
         }
         self.initial.set(false);
         screen = self.screen.get();
@@ -486,6 +513,7 @@ fn run_loop() -> Result<()> {
             timer: Cell::new(0),
             retries: Cell::new(0),
             initial: Cell::new(config.follow_display),
+            dirty: Cell::new(false),
         };
         ensure!(
             Shell_NotifyIconW(NIM_ADD, &icon) != 0,
@@ -504,7 +532,7 @@ fn run_loop() -> Result<()> {
             // Wait for the initial power notification. Missing or indeterminate
             // power is treated as off so a headless login cannot flash the lights.
             state.schedule(window);
-        } else if let Err(error) = execute(&["apply"]) {
+        } else if let Err(error) = state.run_power(&["apply"]) {
             message(window, &format!("{error:#}"), MB_ICONERROR);
         }
         if notification == 0 {
@@ -529,7 +557,7 @@ fn run_loop() -> Result<()> {
                 }
             } else if msg.message == ACTION {
                 let result = match msg.wParam {
-                    TOGGLE => execute(&["toggle"]),
+                    TOGGLE => state.run_power(&["toggle"]),
                     MENU => menu(window, &state),
                     _ => Ok(()),
                 };
@@ -566,6 +594,27 @@ pub fn run() -> Result<()> {
         message(null_mut(), &format!("{error:#}"), MB_ICONERROR);
     }
     result
+}
+
+#[test]
+fn only_new_display_events_reset_the_retry_budget() {
+    // Disable timer creation so the test needs no window or message loop.
+    let state = TrayState {
+        restart: 0,
+        icon: Cell::new(unsafe { mem::zeroed() }),
+        lit: null_mut(),
+        dark: null_mut(),
+        follow: Cell::new(false),
+        screen: Cell::default(),
+        timer: Cell::new(0),
+        retries: Cell::new(2),
+        initial: Cell::new(false),
+        dirty: Cell::new(false),
+    };
+    state.arm_timer(null_mut());
+    assert_eq!(state.retries.get(), 2);
+    state.schedule(null_mut());
+    assert_eq!(state.retries.get(), 0);
 }
 
 #[test]

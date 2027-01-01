@@ -81,8 +81,9 @@ impl Screen {
     }
 
     // None means hardware has not been initialized during this process yet.
-    pub fn transition(self, on: bool, lights_on: Option<bool>) -> bool {
-        self.stable != Some(on) && lights_on != Some(on)
+    // dirty forces a reapply after a failed or partial hardware command.
+    pub fn transition(self, on: bool, lights_on: Option<bool>, dirty: bool) -> bool {
+        dirty || (self.stable != Some(on) && lights_on != Some(on))
     }
 }
 
@@ -177,19 +178,53 @@ mod tests {
     #[test]
     fn only_edges_override_manual_control_and_only_when_needed() {
         let mut screen = Screen::default();
-        assert!(screen.transition(false, None));
-        assert!(screen.transition(true, None));
-        assert!(screen.transition(false, Some(true)));
-        assert!(!screen.transition(false, Some(false)));
+        assert!(screen.transition(false, None, false));
+        assert!(screen.transition(true, None, false));
+        assert!(screen.transition(false, Some(true), false));
+        assert!(!screen.transition(false, Some(false), false));
         screen.stable = Some(true);
         assert_eq!(screen.delay_ms(), 1500);
-        assert!(!screen.transition(true, Some(false)));
-        assert!(!screen.transition(false, Some(false)));
-        assert!(screen.transition(false, Some(true)));
+        assert!(!screen.transition(true, Some(false), false));
+        assert!(!screen.transition(false, Some(false), false));
+        assert!(screen.transition(false, Some(true), false));
         screen.stable = Some(false);
         assert_eq!(screen.delay_ms(), 400);
-        assert!(!screen.transition(false, Some(true)));
-        assert!(screen.transition(true, Some(false)));
-        assert!(!screen.transition(true, Some(true)));
+        assert!(!screen.transition(false, Some(true), false));
+        assert!(screen.transition(true, Some(false), false));
+        assert!(!screen.transition(true, Some(true), false));
+    }
+
+    #[test]
+    fn partial_power_failure_reapplies_once_when_screen_returns() {
+        for on in [true, false] {
+            let screen = Screen {
+                stable: Some(on),
+                ..Screen::default()
+            };
+            assert!(screen.transition(on, Some(on), true));
+            assert!(screen.transition(on, None, true));
+            assert!(!screen.transition(on, Some(on), false));
+        }
+    }
+
+    #[test]
+    fn excluded_paths_stay_ignored_without_base_info() {
+        let path = Target {
+            base: None,
+            ..physical(DP)
+        };
+        let non_pci = Target { pci: false, ..path };
+        let disconnected = Target {
+            forced: true,
+            monitor_path: false,
+            ..path
+        };
+        let indirect = Target {
+            sink: DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+            ..path
+        };
+        assert!(!non_pci.is_physical());
+        assert!(!disconnected.is_physical());
+        assert!(!indirect.is_physical());
     }
 }
