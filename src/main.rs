@@ -6,6 +6,8 @@ mod cli;
 mod color;
 #[cfg(any(windows, test))]
 mod config;
+#[cfg(any(windows, test))]
+mod display;
 #[cfg(windows)]
 mod ene;
 #[cfg(windows)]
@@ -42,6 +44,9 @@ fn execute() -> anyhow::Result<()> {
     {
         if command == cli::Command::Tray {
             return tray::run();
+        }
+        if command == cli::Command::Probe {
+            display::ccd::probe();
         }
         let config = app::run(&command)?;
         println!("configured power: {}", if config.on { "on" } else { "off" });

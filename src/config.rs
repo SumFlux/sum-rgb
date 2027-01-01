@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub on: bool,
+    pub follow_display: bool,
     pub hotkey: String,
     pub aura: bool,
     pub ram_addresses: Vec<u8>,
@@ -18,6 +19,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             on: true,
+            follow_display: true,
             hotkey: "Ctrl+Alt+L".into(),
             aura: true,
             ram_addresses: vec![0x71, 0x73],
@@ -134,6 +136,18 @@ mod tests {
             );
         }
         assert!(Config::parse("ram_addresses = [0x50]").is_err());
+    }
+
+    #[test]
+    fn display_following_defaults_on_for_legacy_configs() {
+        let legacy = Config::parse("on = false").unwrap();
+        assert!(legacy.follow_display);
+        assert!(!legacy.on);
+        assert!(
+            !Config::parse("follow_display = false")
+                .unwrap()
+                .follow_display
+        );
     }
 
     #[test]

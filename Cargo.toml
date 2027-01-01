@@ -16,17 +16,24 @@ toml = "0.8"
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 libloading = "0.8"
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The pure display tests use the SDK's connector constants on all hosts.
+[target.'cfg(not(windows))'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Devices_Display"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,6 +1,12 @@
-use crate::{app, color::RgbColor, lock::Lock};
+use crate::{
+    app,
+    color::RgbColor,
+    display::{ccd, Screen},
+    lock::Lock,
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    cell::Cell,
     env, io, mem,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     process::Command,
@@ -11,7 +17,14 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
-            Console::FreeConsole, LibraryLoader::GetModuleHandleW, Threading::CREATE_NO_WINDOW,
+            Console::FreeConsole,
+            LibraryLoader::GetModuleHandleW,
+            Power::{
+                RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+                POWERBROADCAST_SETTING,
+            },
+            SystemServices::GUID_CONSOLE_DISPLAY_STATE,
+            Threading::CREATE_NO_WINDOW,
         },
         UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -26,6 +39,7 @@ const OFF: usize = 4;
 const STARTUP: usize = 5;
 const EXIT: usize = 6;
 const CONFIG_ERROR: usize = 7;
+const FOLLOW: usize = 8;
 const PICK: usize = 10;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -163,7 +177,7 @@ impl Drop for Popup {
     }
 }
 
-fn menu(window: HWND) -> Result<()> {
+fn menu(window: HWND, state: &TrayState) -> Result<()> {
     let menu = Popup::new()?;
     let config = match app::read() {
         Ok(config) => config,
@@ -181,6 +195,11 @@ fn menu(window: HWND) -> Result<()> {
     };
     menu.add(ON, "开灯", if config.on { MF_CHECKED } else { 0 })?;
     menu.add(OFF, "关灯", if config.on { 0 } else { MF_CHECKED })?;
+    menu.add(
+        FOLLOW,
+        "随屏幕自动开关",
+        if config.follow_display { MF_CHECKED } else { 0 },
+    )?;
     menu.add(0, "", MF_SEPARATOR)?;
     let mut targets = vec![("all", RgbColor::WARM_WHITE)];
     targets.extend(
@@ -207,8 +226,16 @@ fn menu(window: HWND) -> Result<()> {
     menu.add(STARTUP, "如何开机自启…", 0)?;
     menu.add(EXIT, "退出", 0)?;
     match menu.show(window) {
-        ON => execute(&["on"]),
-        OFF => execute(&["off"]),
+        ON if !config.on => execute(&["on"]),
+        OFF if config.on => execute(&["off"]),
+        FOLLOW => {
+            state.follow.set(app::toggle_follow()?);
+            let mut screen = state.screen.get();
+            screen.stable = None;
+            state.screen.set(screen);
+            state.schedule(window);
+            Ok(())
+        }
         STARTUP => {
             let path = env::current_exe()?;
             let hint=format!("在任务计划程序中创建登录任务，选择“仅当用户登录时运行”和“使用最高权限运行”。\n程序为 {}\n参数为 tray\n请先关闭其他 RGB 软件自启。",path.display());
@@ -236,7 +263,76 @@ fn menu(window: HWND) -> Result<()> {
 
 struct TrayState {
     restart: u32,
-    icon: NOTIFYICONDATAW,
+    icon: Cell<NOTIFYICONDATAW>,
+    lit: HICON,
+    dark: HICON,
+    follow: Cell<bool>,
+    screen: Cell<Screen>,
+    timer: Cell<usize>,
+    retries: Cell<u8>,
+    initial: Cell<bool>,
+}
+
+impl TrayState {
+    fn refresh(&self, on: bool) {
+        let mut icon = self.icon.get();
+        let handle = if on { self.lit } else { self.dark };
+        if icon.hIcon != handle {
+            icon.hIcon = handle;
+            self.icon.set(icon);
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &icon);
+            }
+        }
+    }
+
+    fn schedule(&self, window: HWND) {
+        // KillTimer doesn't remove already queued messages. A new ID makes
+        // those stale expirations harmless, including during modal menus.
+        let previous = self.timer.get();
+        unsafe {
+            KillTimer(window, previous);
+        }
+        let id = previous.wrapping_add(1).max(1);
+        self.timer.set(id);
+        if self.follow.get() {
+            let delay = self.screen.get().delay_ms();
+            unsafe {
+                SetTimer(window, id, delay, None);
+            }
+        }
+    }
+
+    fn sync(&self, window: HWND) -> Result<()> {
+        let initial = self.initial.get();
+        let mut screen = self.screen.get();
+        let on = match screen.is_on(ccd::has_physical) {
+            Ok(on) => on,
+            Err(_) if self.retries.get() < 2 => {
+                self.retries.set(self.retries.get() + 1);
+                self.schedule(window);
+                return Ok(());
+            }
+            Err(_) if initial => false,
+            Err(error) => return Err(error.into()),
+        };
+        self.retries.set(0);
+        if !initial && screen.stable == Some(on) {
+            return Ok(());
+        }
+        // Hardware state is unknown at process start. Apply exactly once even
+        // when the saved flag already agrees with the screen.
+        let lights_on = if initial { None } else { Some(app::read()?.on) };
+        if screen.transition(on, lights_on) {
+            execute(&[if on { "on" } else { "off" }])?;
+        }
+        self.initial.set(false);
+        screen = self.screen.get();
+        screen.stable = Some(on);
+        self.screen.set(screen);
+        self.refresh(on);
+        Ok(())
+    }
 }
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -244,8 +340,36 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
     let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const TrayState;
     if let Some(state) = state.as_ref() {
         if state.restart != 0 && msg == state.restart {
-            Shell_NotifyIconW(NIM_ADD, &state.icon);
+            Shell_NotifyIconW(NIM_ADD, &state.icon.get());
             return 0;
+        }
+        match msg {
+            WM_POWERBROADCAST if w == PBT_POWERSETTINGCHANGE as usize && l != 0 => {
+                // The variable-length payload is only valid inside WndProc.
+                let setting = l as *const POWERBROADCAST_SETTING;
+                let guid = (*setting).PowerSetting;
+                let expected = GUID_CONSOLE_DISPLAY_STATE;
+                if guid.data1 == expected.data1
+                    && guid.data2 == expected.data2
+                    && guid.data3 == expected.data3
+                    && guid.data4 == expected.data4
+                    && (*setting).DataLength == 4
+                {
+                    let value = std::ptr::addr_of!((*setting).Data)
+                        .cast::<u32>()
+                        .read_unaligned();
+                    let mut screen = state.screen.get();
+                    if screen.power_event(value) {
+                        state.screen.set(screen);
+                        state.schedule(window);
+                    }
+                }
+                return 1;
+            }
+            WM_DISPLAYCHANGE => state.schedule(window),
+            // Forced DP paths may survive a monitor removal without a mode change.
+            WM_DEVICECHANGE if w == DBT_DEVNODES_CHANGED as usize => state.schedule(window),
+            _ => {}
         }
     }
     let action = match msg {
@@ -263,14 +387,18 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
 }
 
 // A 16px additive RGB mark. CreateIcon consumes bottom-up BGRA rows.
-fn create_icon() -> Result<HICON> {
+fn create_icon(on: bool) -> Result<HICON> {
     let mut pixels = [0u8; 16 * 16 * 4];
     for y in 0i32..16 {
         for x in 0i32..16 {
             let offset = ((15 - y) * 16 + x) as usize * 4;
             for (channel, cx, cy) in [(0, 5, 10), (1, 10, 10), (2, 8, 5)] {
                 if (x - cx).pow(2) + (y - cy).pow(2) <= 20 {
-                    pixels[offset + channel] = 255;
+                    if on {
+                        pixels[offset + channel] = 255;
+                    } else {
+                        pixels[offset..offset + 3].fill(128);
+                    }
                     pixels[offset + 3] = 255;
                 }
             }
@@ -335,28 +463,56 @@ fn run_loop() -> Result<()> {
         if restart != 0 {
             ChangeWindowMessageFilterEx(window, restart, MSGFLT_ALLOW, null_mut());
         }
+        let lit = create_icon(true)?;
+        let dark = create_icon(false)?;
         let mut icon = NOTIFYICONDATAW {
             cbSize: mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: window,
             uID: 1,
             uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
             uCallbackMessage: CALLBACK,
-            hIcon: create_icon()?,
+            hIcon: if config.on { lit } else { dark },
             ..mem::zeroed()
         };
         let tip = wide("sum-rgb · 左键开关，右键设置");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
-        let state = TrayState { restart, icon };
+        let state = TrayState {
+            restart,
+            icon: Cell::new(icon),
+            lit,
+            dark,
+            follow: Cell::new(config.follow_display),
+            screen: Cell::default(),
+            timer: Cell::new(0),
+            retries: Cell::new(0),
+            initial: Cell::new(config.follow_display),
+        };
         ensure!(
-            Shell_NotifyIconW(NIM_ADD, &state.icon) != 0,
+            Shell_NotifyIconW(NIM_ADD, &icon) != 0,
             "cannot add tray icon"
         );
         SetWindowLongPtrW(window, GWLP_USERDATA, (&state as *const TrayState) as isize);
         if let Err(error) = register_key(window, &config.hotkey) {
             message(window, &format!("{error:#}"), MB_ICONWARNING);
         }
-        if let Err(error) = execute(&["apply"]) {
+        let notification = RegisterPowerSettingNotification(
+            window,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+        if config.follow_display {
+            // Wait for the initial power notification. Missing or indeterminate
+            // power is treated as off so a headless login cannot flash the lights.
+            state.schedule(window);
+        } else if let Err(error) = execute(&["apply"]) {
             message(window, &format!("{error:#}"), MB_ICONERROR);
+        }
+        if notification == 0 {
+            message(
+                window,
+                "无法注册屏幕电源通知，自动开灯不可用。",
+                MB_ICONWARNING,
+            );
         }
         let mut msg: MSG = mem::zeroed();
         loop {
@@ -364,24 +520,38 @@ fn run_loop() -> Result<()> {
             if status <= 0 {
                 break;
             }
-            if msg.message == ACTION {
+            if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam == state.timer.get() {
+                KillTimer(window, msg.wParam);
+                if state.follow.get() {
+                    if let Err(error) = state.sync(window) {
+                        message(window, &format!("{error:#}"), MB_ICONERROR);
+                    }
+                }
+            } else if msg.message == ACTION {
                 let result = match msg.wParam {
                     TOGGLE => execute(&["toggle"]),
-                    MENU => menu(window),
+                    MENU => menu(window, &state),
                     _ => Ok(()),
                 };
                 if let Err(error) = result {
                     message(window, &format!("{error:#}"), MB_ICONERROR);
+                } else if let Ok(config) = app::read() {
+                    state.refresh(config.on);
                 }
             } else {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+        KillTimer(window, state.timer.get());
+        if notification != 0 {
+            UnregisterPowerSettingNotification(notification);
+        }
         UnregisterHotKey(window, 1);
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-        Shell_NotifyIconW(NIM_DELETE, &state.icon);
-        DestroyIcon(state.icon.hIcon);
+        Shell_NotifyIconW(NIM_DELETE, &state.icon.get());
+        DestroyIcon(lit);
+        DestroyIcon(dark);
         DestroyWindow(window);
     }
     Ok(())

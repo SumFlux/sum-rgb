@@ -67,6 +67,7 @@ pub fn run(command: &Command) -> Result<Config> {
     if matches!(command, Command::Status) {
         return Ok(config);
     }
+    let saved = config.clone();
     let probe = matches!(command, Command::Probe);
     let wants_board = match command {
         Command::Set(id, _) => {
@@ -114,13 +115,7 @@ pub fn run(command: &Command) -> Result<Config> {
         config.register(id);
     }
 
-    // Stage the new settings before any lighting writes. Keep disk I/O and
-    // other device operations outside the two shared SMBus/PCI mutexes.
-    let path = path()?;
-    let tmp = path.with_extension("toml.tmp");
-    fs::create_dir_all(path.parent().context("invalid config directory")?)?;
-    let result = (|| -> Result<()> {
-        fs::write(&tmp, toml::to_string_pretty(&config)?)?;
+    commit(&config, saved != config, || {
         memory(&addresses, &config, probe)?;
         if !probe {
             if let Some(board) = board {
@@ -130,6 +125,30 @@ pub fn run(command: &Command) -> Result<Config> {
                 gpu.apply(config.effective("gpu")).context("gpu")?;
             }
         }
+        Ok(())
+    })?;
+    Ok(config)
+}
+
+pub fn toggle_follow() -> Result<bool> {
+    let _lock = Lock::acquire(r"Global\sum-rgb.settings", 10000)?;
+    let mut config = read()?;
+    config.follow_display = !config.follow_display;
+    commit(&config, true, || Ok(()))?;
+    Ok(config.follow_display)
+}
+
+// Stage changed settings before hardware I/O, then commit outside the bus locks.
+fn commit(config: &Config, changed: bool, apply: impl FnOnce() -> Result<()>) -> Result<()> {
+    if !changed {
+        return apply();
+    }
+    let path = path()?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::create_dir_all(path.parent().context("invalid config directory")?)?;
+    let result = (|| -> Result<()> {
+        fs::write(&tmp, toml::to_string_pretty(config)?)?;
+        apply()?;
         fs::rename(&tmp, &path)?;
         Ok(())
     })();
@@ -139,5 +158,5 @@ pub fn run(command: &Command) -> Result<Config> {
             error.context("settings not committed, retry or run apply to restore saved colors")
         );
     }
-    Ok(config)
+    Ok(())
 }

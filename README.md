@@ -21,7 +21,7 @@ Windows x64 静态灯效工具，提供单次执行的 CLI 和原生 Win32 托�
 
 | 命令 | 行为 |
 | --- | --- |
-| `.\sum-rgb.exe probe` | 查询主板通道、显卡身份与内存模式，将新设备和默认色补入配置，保留当前灯效 |
+| `.\sum-rgb.exe probe` | 查询显示路径、主板通道、显卡身份与内存模式，将新设备和默认色补入配置，保留当前灯效 |
 | `.\sum-rgb.exe status` | 读取配置中的总开关和目标颜色，离线可用 |
 | `.\sum-rgb.exe off` | 全部写黑并保留各自开灯颜色 |
 | `.\sum-rgb.exe on` | 恢复每个设备的固定色，黑色设备继续熄灭 |
@@ -30,11 +30,19 @@ Windows x64 静态灯效工具，提供单次执行的 CLI 和原生 Win32 托�
 | `.\sum-rgb.exe set ram.0x71 '#000000'` | 让一条内存常灭 |
 | `.\sum-rgb.exe set all warm-white` | 将所有已识别部件的开灯颜色统一为暖白，包括内存 |
 | `.\sum-rgb.exe apply` | 按配置重新应用当前开关和颜色，适用于手动改文件或睡眠唤醒后 |
-| `.\sum-rgb.exe tray` | 应用一次配置并进入托盘，双击 exe 效果相同 |
+| `.\sum-rgb.exe tray` | 启动托盘并按随屏设置初始化灯光，双击 exe 效果相同 |
 
 `set` 支持 `probe` 输出的具体 ID，也支持 `all`（全部）、`mb`（主板全部）、`argb`（全部 ARGB）、`ram`（全部内存）。颜色支持 `#RRGGBB`、`R,G,B`、`off`、`warm-white`、`ice-blue` 等。单次命令执行完即退出，适用于计划任务和远程调用。
 
 左键单击 RGB 图标或按 `Ctrl+Alt+L` 切换。右键可开关、统一或逐个选色、设常灭、查看自启方法或退出。选色器使用 Windows 原生 `ChooseColorW`。退出托盘后控制器继续保持当前状态。若需开机自启，在任务计划程序中创建“登录时”任务，使用 exe 的绝对路径，参数 `tray`，勾选“仅当用户登录时运行”，按 PawnIO 需要选择最高权限。先关闭其他灯效管理器的自启。
+
+## 随屏幕自动开关
+
+托盘右键菜单中的“随屏幕自动开关”对应 `follow_display`，旧配置默认开启。启动或重新勾选时，只有 Windows 报告亮屏且至少一台物理显示器处于活动状态才会开灯。无屏、仅有虚拟屏或系统息屏时写入全黑。变暗过渡保持原状态。关灯等待约 1.5 秒，开灯约 0.4 秒，合并切分辨率等操作产生的连续通知。
+
+开关灯会同步 `on`、托盘图标（彩色开、灰色关）和菜单。开灯恢复各部件配色，`#000000` 继续熄灭。手动切换保持到下次屏幕亮灭，取消勾选后可完全手动控制。直接编辑 `follow_display` 后重启托盘。
+
+在交互桌面运行 `probe` 查看当前会话的每条活动路径。`physical` 表示 PCI 显卡上的可用物理接口（如 DP、HDMI、内屏）。`virtual/ignored` 包括 UU 远程等间接显示、无线投屏、虚拟适配器，以及系统强制保留但显示器设备已消失的路径。EDID 可能来自缓存或虚拟屏，仅供诊断。若显示器按键关机后仍向 Windows 报告正常连接，且系统电源状态也没变，托盘无法感知这次关机。
 
 ## 配置和设备范围
 
@@ -42,6 +50,7 @@ Windows x64 静态灯效工具，提供单次执行的 CLI 和原生 Win32 托�
 
 ~~~toml
 on = true
+follow_display = true
 hotkey = "Ctrl+Alt+L"
 aura = true
 ram_addresses = [0x71, 0x73]
@@ -72,7 +81,7 @@ sum-rgb is a native Windows x64 static lighting controller. Use the executable f
 
 Build using the commands below and place `sum-rgb.exe` in a permanent directory such as `dist`. ENE control also requires [PawnIO x64](https://pawnio.eu/) with `%ProgramFiles%\PawnIO\PawnIOLib.dll` and a signed `SmbusI801.bin` next to the executable. Run `.\scripts\fetch-pawnio-module.ps1 -Destination '.\dist'` from the repository. The installer script checks the upstream archive's SHA-256 and extracts only that module. For motherboard-only use, create the configuration above with `ram_addresses = []` and `gpu = false` before first use.
 
-Close other applications controlling the same LEDs. Use an elevated PowerShell for PawnIO. With RAM control enabled, the tray requests elevation at launch if needed. Run `.\sum-rgb.exe probe` from the deployment directory to check the device list and populate missing colors without applying lighting. Run `on` to apply the colors or launch `tray` to apply the saved state and stay in the notification area. Double-clicking the executable also starts the tray.
+Close other applications controlling the same LEDs. Use an elevated PowerShell for PawnIO. With RAM control enabled, the tray requests elevation at launch if needed. Run `.\sum-rgb.exe probe` from the deployment directory to check the device list and populate missing colors without applying lighting. Run `on` to apply the colors or launch `tray` to initialize lighting and stay in the notification area. Double-clicking the executable also starts the tray.
 
 ### Usage
 
@@ -80,6 +89,14 @@ Close other applications controlling the same LEDs. Use an elevated PowerShell f
 - `set mb.argb2 '#A8D8FF'` changes one header. `set ram.0x73 off` keeps one DIMM dark. `set all warm-white` overwrites every detected target, including RAM. Changes made while off become visible on the next `on`. Use an exact ID from `probe` or a group (`mb`, `argb`, `ram`, `all`). Quote hex colors in PowerShell. Decimal RGB triples and presets such as `ice-blue` are also accepted.
 - Left-click the RGB icon or press `Ctrl+Alt+L` to toggle. Right-click for power, per-target and unified color pickers, permanent black, startup help and exit. The menu is in Chinese. For automatic startup, schedule the absolute executable path with argument `tray` at logon, only when the user is logged on, with highest privileges if needed. Disable competing RGB startup entries first.
 - Edit `%APPDATA%\sum-rgb\config.toml` as UTF-8 using the example above. Use one or more of `Ctrl`, `Alt`, `Shift` and `Win` plus a letter or digit. An empty `hotkey` disables the shortcut. Restart the tray after changing it. Saving rewrites TOML formatting and comments, and may serialize addresses in decimal.
+
+### Follow display
+
+The tray menu item “随屏幕自动开关” toggles `follow_display` immediately. It defaults to `true` even in older configurations. Restart the tray after editing this setting by hand. At startup and when enabled, lighting requires both Windows display power and an active physical monitor. A headless or virtual-only session starts dark. Dimming retains the previous power state. Notifications are debounced for about 1.5 seconds before switching off and 0.4 seconds before switching on.
+
+The tray updates `on`, its menu and icon (color for on, gray for off). It restores each saved color, including `#000000`. Manual changes last until the next screen transition. Uncheck the option for manual control.
+
+Run `probe` on the interactive desktop to inspect active paths in that session. A `physical` path needs an available connector such as DP, HDMI or an internal panel on a PCI graphics adapter. `virtual/ignored` covers indirect displays such as remote desktop drivers, wireless displays, virtual adapters and forced paths with a missing monitor interface. Cached or emulated EDID alone cannot establish presence. A monitor power button is detectable only if Windows reports a power or connection change.
 
 ### Hardware and recovery
 
@@ -95,6 +112,7 @@ Close other applications controlling the same LEDs. Use an elevated PowerShell f
 ~~~sh
 cargo fmt --check
 cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 cargo build --locked --release --target x86_64-pc-windows-gnu
 ~~~
